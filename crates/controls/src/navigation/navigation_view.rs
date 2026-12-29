@@ -725,7 +725,7 @@ struct IndicatorAnimation {
     from: Bounds<Pixels>,
     /// `LayoutRoot` of the item being left.
     from_item: Bounds<Pixels>,
-    /// The item being left is going away, because `to` was collapsed.
+    /// The item being left is going away, because `to` or the pane was collapsed.
     collapsed: bool,
     to: SharedString,
     start: Instant,
@@ -1099,6 +1099,8 @@ struct Frame {
     expanded: HashSet<SharedString>,
     /// The items whose children are appearing or disappearing.
     disclosing: HashMap<SharedString, f32>,
+    /// How much of the children has room: they fold with a pane that closes to icons.
+    inline: f32,
     flyout: Option<SharedString>,
     overlay_open: bool,
     top: bool,
@@ -1128,7 +1130,7 @@ impl Frame {
         } else {
             0.0
         };
-        self.disclosing.get(key).copied().unwrap_or(still)
+        self.disclosing.get(key).copied().unwrap_or(still) * self.inline
     }
 
     /// The height of entries in an open pane.
@@ -2835,7 +2837,9 @@ impl RenderOnce for NavigationView {
                 let collapsed = state.indicator.as_ref().is_some_and(|left| {
                     [&self.menu_items, &self.footer_menu_items]
                         .into_iter()
-                        .find_map(|items| indicator_key(items, left, &expanded_set, true))
+                        .find_map(|items| {
+                            indicator_key(items, left, &expanded_set, inline_children)
+                        })
                         .is_some_and(|shown| shown != *left && Some(shown) == indicator)
                 });
                 let from = state.indicator.as_ref().and_then(|key| {
@@ -2882,6 +2886,11 @@ impl RenderOnce for NavigationView {
             animating: animation.is_some(),
             expanded: expanded_set,
             disclosing,
+            inline: if top || display_mode == NavigationViewDisplayMode::Minimal {
+                1.0
+            } else {
+                pane_progress
+            },
             flyout: state.read(cx).flyout.clone(),
             overlay_open,
             top,

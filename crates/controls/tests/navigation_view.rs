@@ -197,6 +197,36 @@ fn parents_expand_and_selects_on_invoked(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn children_fold_with_the_pane(cx: &mut TestAppContext) {
+    let (_, cx) = open(cx, NavigationViewPaneDisplayMode::Left, false);
+    let animate = |cx: &mut VisualTestContext, preference| {
+        cx.update(|_, cx| gpui_base::set_reduce_motion_preference(preference, cx));
+    };
+    let docs = |cx: &mut VisualTestContext| {
+        let docs = find(cx, &item_id("docs")).expect("docs");
+        f32::from(docs.bounds().origin.y)
+    };
+    animate(cx, gpui_base::ReduceMotionPreference::Reduce);
+    let folded = docs(cx);
+    click(cx, &item_id("account"));
+    let unfolded = docs(cx);
+    assert!(unfolded > folded);
+    animate(cx, gpui_base::ReduceMotionPreference::Allow);
+    let toggle = ElementId::from((ElementId::from("nav"), "toggle"));
+    for _ in 0..2 {
+        click(cx, &toggle);
+        let mut between = 0;
+        for _ in 0..60 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let y = docs(cx);
+            between += usize::from(y > folded + 1.0 && y < unfolded - 1.0);
+        }
+        assert!(between > 0, "the items below jump");
+    }
+}
+
+#[gpui::test]
 fn arrow_keys_move_focus_and_selection_follows(cx: &mut TestAppContext) {
     let (log, cx) = open(cx, NavigationViewPaneDisplayMode::Top, true);
     // Tab into the view; focus the selected item by clicking it.
