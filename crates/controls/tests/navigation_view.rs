@@ -167,7 +167,7 @@ fn left_items_select_and_report_state(cx: &mut TestAppContext) {
 #[gpui::test]
 fn parents_expand_and_selects_on_invoked(cx: &mut TestAppContext) {
     let (log, cx) = open(cx, NavigationViewPaneDisplayMode::Left, false);
-    // The children take their place at once.
+    // The items below take their place at once.
     cx.update(|_, cx| {
         gpui_base::set_reduce_motion_preference(gpui_base::ReduceMotionPreference::Reduce, cx);
     });
@@ -197,32 +197,38 @@ fn parents_expand_and_selects_on_invoked(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn children_fold_with_the_pane(cx: &mut TestAppContext) {
+fn items_below_slide_when_children_show_or_hide(cx: &mut TestAppContext) {
     let (_, cx) = open(cx, NavigationViewPaneDisplayMode::Left, false);
-    let animate = |cx: &mut VisualTestContext, preference| {
-        cx.update(|_, cx| gpui_base::set_reduce_motion_preference(preference, cx));
-    };
+    cx.update(|_, cx| {
+        gpui_base::set_reduce_motion_preference(gpui_base::ReduceMotionPreference::Allow, cx);
+    });
     let docs = |cx: &mut VisualTestContext| {
         let docs = find(cx, &item_id("docs")).expect("docs");
         f32::from(docs.bounds().origin.y)
     };
-    animate(cx, gpui_base::ReduceMotionPreference::Reduce);
-    let folded = docs(cx);
-    click(cx, &item_id("account"));
-    let unfolded = docs(cx);
-    assert!(unfolded > folded);
-    animate(cx, gpui_base::ReduceMotionPreference::Allow);
     let toggle = ElementId::from((ElementId::from("nav"), "toggle"));
-    for _ in 0..2 {
-        click(cx, &toggle);
-        let mut between = 0;
-        for _ in 0..60 {
+    // Expand the item, close the pane, open it again, collapse the item.
+    for (clicked, shows) in [
+        (item_id("account"), true),
+        (toggle.clone(), false),
+        (toggle, true),
+        (item_id("account"), false),
+    ] {
+        let before = docs(cx);
+        click(cx, &clicked);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // The children do not wait for the items below.
+        assert_eq!(find(cx, &item_id("mail")).is_some(), shows);
+        let mut positions = Vec::new();
+        for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(10));
             cx.update(|window, cx| window.draw(cx).clear(cx));
-            let y = docs(cx);
-            between += usize::from(y > folded + 1.0 && y < unfolded - 1.0);
+            positions.push(docs(cx));
         }
-        assert!(between > 0, "the items below jump");
+        let after = docs(cx);
+        assert!((after > before) == shows && after != before);
+        let between = |y: &f32| (y - before).abs() > 1.0 && (y - after).abs() > 1.0;
+        assert!(positions.iter().any(between), "{positions:?}");
     }
 }
 
