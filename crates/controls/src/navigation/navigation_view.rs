@@ -22,6 +22,8 @@
 //! (`NavigationView::PlayIndicatorAnimations`), clipped to the items it leaves and
 //! enters. The settings gear, the back and pane toggle buttons, and the expand
 //! chevrons are `AnimatedIcon`s.
+//!
+//! The children of an item appear and disappear with an animation (`Disclosure`).
 
 use std::{
     cell::RefCell,
@@ -129,6 +131,11 @@ const INDICATOR_FRAME2: (f32, f32, f32, f32) = (0.1, 0.9, 0.2, 1.0);
 /// The easing Composition gives key frames without one, as in
 /// `PlayIndicatorNonSameLevelAnimations`.
 const INDICATOR_DEFAULT_EASING: (f32, f32, f32, f32) = (0.41, 0.52, 0.0, 0.94);
+/// How children appear and disappear, as the content of `Expander`.
+const EXPAND_DURATION: Duration = Duration::from_millis(333);
+const EXPAND_SPLINE: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 1.0);
+const COLLAPSE_DURATION: Duration = Duration::from_millis(167);
+const COLLAPSE_SPLINE: (f32, f32, f32, f32) = (1.0, 1.0, 0.0, 1.0);
 /// `SplitView` overlay transitions: `KeySpline="0.1,0.9 0.2,1.0"`, 0:0:0.35 to open
 /// and 0:0:0.12 to close.
 const OVERLAY_SPLINE: (f32, f32, f32, f32) = (0.1, 0.9, 0.2, 1.0);
@@ -718,6 +725,8 @@ struct IndicatorAnimation {
     from: Bounds<Pixels>,
     /// `LayoutRoot` of the item being left.
     from_item: Bounds<Pixels>,
+    /// The item being left is going away, because `to` was collapsed.
+    collapsed: bool,
     to: SharedString,
     start: Instant,
 }
@@ -730,6 +739,49 @@ struct Animation {
     start: Option<Instant>,
 }
 
+/// How much of the children of an item is shown, from 0 to 1.
+struct Disclosure {
+    expanded: bool,
+    shown: f32,
+    from: f32,
+    start: Option<Instant>,
+}
+
+impl Disclosure {
+    fn new(expanded: bool) -> Self {
+        let shown = if expanded { 1.0 } else { 0.0 };
+        Self {
+            expanded,
+            shown,
+            from: shown,
+            start: None,
+        }
+    }
+
+    /// Moves towards `expanded`, from where it is when the direction changes.
+    fn advance(&mut self, expanded: bool, animated: bool, now: Instant) {
+        if self.expanded != expanded {
+            (self.expanded, self.from, self.start) = (expanded, self.shown, Some(now));
+        }
+        let (target, duration, curve) = if expanded {
+            (1.0, EXPAND_DURATION, EXPAND_SPLINE)
+        } else {
+            (0.0, COLLAPSE_DURATION, COLLAPSE_SPLINE)
+        };
+        let elapsed = self.start.map(|start| now.duration_since(start));
+        self.shown = match elapsed.filter(|elapsed| animated && *elapsed < duration) {
+            Some(elapsed) => {
+                let t = elapsed.as_secs_f32() / duration.as_secs_f32();
+                self.from + (target - self.from) * spline(curve, t)
+            }
+            None => {
+                self.start = None;
+                target
+            }
+        };
+    }
+}
+
 /// State the control keeps between frames.
 struct NavState {
     width: f32,
@@ -737,6 +789,7 @@ struct NavState {
     display_mode: Option<NavigationViewDisplayMode>,
     expanded: HashSet<SharedString>,
     declared: HashMap<SharedString, bool>,
+    disclosures: HashMap<SharedString, Disclosure>,
     /// The item whose children flyout is open, or [`OVERFLOW_KEY`].
     flyout: Option<SharedString>,
     /// The element that opened the flyout; focus returns to it.
@@ -764,6 +817,7 @@ impl NavState {
             display_mode: None,
             expanded: HashSet::new(),
             declared: HashMap::new(),
+            disclosures: HashMap::new(),
             flyout: None,
             flyout_owner: None,
             focus_flyout: false,
@@ -1043,6 +1097,8 @@ struct Frame {
     indicator: Option<SharedString>,
     animating: bool,
     expanded: HashSet<SharedString>,
+    /// The items whose children are appearing or disappearing.
+    disclosing: HashMap<SharedString, f32>,
     flyout: Option<SharedString>,
     overlay_open: bool,
     top: bool,
@@ -1063,6 +1119,33 @@ impl Frame {
 
     fn header_text(&self) -> TextSpec {
         style_text(&self.theme, styles::NAVIGATION_VIEW_ITEM_HEADER_TEXT_STYLE)
+    }
+
+    /// How much of the children of an item is shown in an open pane.
+    fn shown(&self, key: &SharedString) -> f32 {
+        let still = if self.expanded.contains(key) {
+            1.0
+        } else {
+            0.0
+        };
+        self.disclosing.get(key).copied().unwrap_or(still)
+    }
+
+    /// The height of entries in an open pane.
+    fn height(&self, entries: &[NavigationViewMenuItem]) -> f32 {
+        let m = &self.metrics;
+        let entry_height = |entry: &NavigationViewMenuItem| {
+            let (height, margin) = match entry {
+                NavigationViewMenuItem::Header(_) => (ITEM_HEADER_HEIGHT, m.inner_header_margin),
+                NavigationViewMenuItem::Separator => (m.separator_height, m.separator_margin),
+                NavigationViewMenuItem::Item(item) => {
+                    let children = self.shown(&item.key) * self.height(&item.children);
+                    (m.item_min_height + children, m.item_button_margin)
+                }
+            };
+            margin.top + height + margin.bottom
+        };
+        entries.iter().map(entry_height).sum()
     }
 }
 
@@ -1580,7 +1663,9 @@ fn render_entry(
             out.push(render_item(
                 frame, item, placement, depth, footer, in_flyout, window, cx,
             ));
-            if placement == Placement::Left && frame.expanded.contains(&item.key) {
+            let shown = frame.shown(&item.key);
+            if placement == Placement::Left && shown > 0.0 {
+                let mut children = Vec::new();
                 for child in &item.children {
                     render_entry(
                         frame,
@@ -1589,10 +1674,19 @@ fn render_entry(
                         depth + 1,
                         footer,
                         in_flyout,
-                        out,
+                        &mut children,
                         window,
                         cx,
                     );
+                }
+                if shown < 1.0 {
+                    let clip = div()
+                        .h(px(shown * frame.height(&item.children)))
+                        .overflow_hidden()
+                        .opacity(shown);
+                    out.push(clip.children(children).into_any_element());
+                } else {
+                    out.append(&mut children);
                 }
             }
         }
@@ -2570,6 +2664,7 @@ impl RenderOnce for NavigationView {
         let mut initial = Vec::new();
         collect_initial_expanded(&self.menu_items, &mut initial);
         collect_initial_expanded(&self.footer_menu_items, &mut initial);
+        let parents: Vec<SharedString> = initial.iter().map(|(key, _)| key.clone()).collect();
         let previous_mode = state.update(cx, |state, _| {
             for (key, expanded) in initial {
                 let previous = state.declared.insert(key.clone(), expanded);
@@ -2603,6 +2698,24 @@ impl RenderOnce for NavigationView {
         let mode_changed = previous_mode.is_some() && previous_mode != Some(display_mode);
         if mode_changed && let Some(handler) = self.on_display_mode_changed.clone() {
             window.defer(cx, move |window, cx| handler(display_mode, window, cx));
+        }
+        // The children that are appearing or disappearing.
+        let disclosing: HashMap<SharedString, f32> = state.update(cx, |state, _| {
+            let now = Instant::now();
+            state.disclosures.retain(|key, _| parents.contains(key));
+            for key in parents {
+                let expanded = state.expanded.contains(&key);
+                state
+                    .disclosures
+                    .entry(key)
+                    .or_insert_with(|| Disclosure::new(expanded))
+                    .advance(expanded, !reduce_motion, now);
+            }
+            let moving = state.disclosures.iter().filter(|(_, d)| d.start.is_some());
+            moving.map(|(key, d)| (key.clone(), d.shown)).collect()
+        });
+        if !disclosing.is_empty() {
+            window.request_animation_frame();
         }
         // The new mode opened or closed the pane: an application that stores
         // `IsPaneOpen` has to follow, and its old value does not apply to this frame.
@@ -2719,6 +2832,12 @@ impl RenderOnce for NavigationView {
         });
         let animation = state.update(cx, |state, _| {
             if state.indicator != indicator {
+                let collapsed = state.indicator.as_ref().is_some_and(|left| {
+                    [&self.menu_items, &self.footer_menu_items]
+                        .into_iter()
+                        .find_map(|items| indicator_key(items, left, &expanded_set, true))
+                        .is_some_and(|shown| shown != *left && Some(shown) == indicator)
+                });
                 let from = state.indicator.as_ref().and_then(|key| {
                     let rects = state.rects.borrow();
                     Some((*rects.get(key)?, *rects.get(&layout_root_key(key))?))
@@ -2728,6 +2847,7 @@ impl RenderOnce for NavigationView {
                         Some(IndicatorAnimation {
                             from,
                             from_item,
+                            collapsed,
                             to: to.clone(),
                             start: Instant::now(),
                         })
@@ -2761,6 +2881,7 @@ impl RenderOnce for NavigationView {
             indicator: indicator.clone(),
             animating: animation.is_some(),
             expanded: expanded_set,
+            disclosing,
             flyout: state.read(cx).flyout.clone(),
             overlay_open,
             top,
@@ -3507,6 +3628,12 @@ fn finish(
         } else {
             m.indicator_radius
         };
+        // Fades with the item being left, instead of staying over those below.
+        let left_opacity = if animation.collapsed {
+            frame.shown(&animation.to)
+        } else {
+            1.0
+        };
         root = root.child(
             canvas(
                 |_, _, _| {},
@@ -3522,7 +3649,8 @@ fn finish(
                     let t = (animation.start.elapsed().as_secs_f32()
                         / INDICATOR_DURATION.as_secs_f32())
                     .min(1.0);
-                    let frames = indicator_frames(animation.from, to, top, t);
+                    let mut frames = indicator_frames(animation.from, to, top, t);
+                    frames[0].opacity *= left_opacity;
                     for (frame, item) in frames.into_iter().zip([animation.from_item, to_item]) {
                         let bounds = clip.map_or(item, |clip| clip.intersect(&item));
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -3552,6 +3680,26 @@ mod tests {
     use gpui::{Bounds, point, px, size};
 
     use super::*;
+
+    #[test]
+    fn children_appear_and_turn_back_without_a_jump() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut children = Disclosure::new(false);
+        children.advance(true, true, at(0));
+        assert_eq!(children.shown, 0.0);
+        children.advance(true, true, at(20));
+        let shown = children.shown;
+        assert!(shown > 0.0 && shown < 1.0, "{shown}");
+        children.advance(false, true, at(20));
+        assert_eq!(children.shown, shown);
+        children.advance(false, true, at(100));
+        assert!(children.shown < shown);
+        children.advance(false, true, at(200));
+        assert!(children.shown == 0.0 && children.start.is_none());
+        children.advance(true, false, at(201));
+        assert!(children.shown == 1.0 && children.start.is_none());
+    }
 
     fn rect(y: f32) -> Bounds<Pixels> {
         Bounds {

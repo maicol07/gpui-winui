@@ -167,6 +167,10 @@ fn left_items_select_and_report_state(cx: &mut TestAppContext) {
 #[gpui::test]
 fn parents_expand_and_selects_on_invoked(cx: &mut TestAppContext) {
     let (log, cx) = open(cx, NavigationViewPaneDisplayMode::Left, false);
+    // The children take their place at once.
+    cx.update(|_, cx| {
+        gpui_base::set_reduce_motion_preference(gpui_base::ReduceMotionPreference::Reduce, cx);
+    });
     assert!(find(cx, &item_id("mail")).is_none());
     assert_eq!(
         find(cx, &item_id("account")).and_then(|s| s.expanded()),
