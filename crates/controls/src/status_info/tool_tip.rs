@@ -11,7 +11,7 @@
 //! `gpui_base::TooltipDefaults` (GPUI cannot read the system mouse hover time that
 //! XAML uses).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Anchor, AnyElement, App, Bounds, Context, Element, ElementId, Entity, FocusHandle,
@@ -27,7 +27,7 @@ use gpui_winui_core::{
 };
 use gpui_winui_theme::keys;
 
-use crate::common::{presenter::chrome_layer_with_focus, style::StyleExt};
+use crate::common::{motion::progress, presenter::chrome_layer_with_focus, style::StyleExt};
 
 /// The draw priority of tooltip popups (above `gpui_base::POPUP_PRIORITY`).
 const TOOLTIP_PRIORITY: usize = 200;
@@ -35,6 +35,9 @@ const TOOLTIP_PRIORITY: usize = 200;
 /// `DEFAULT_KEYBOARD_OFFSET`: the gap between the owner and a tooltip that keyboard focus
 /// opens.
 const KEYBOARD_OFFSET: f32 = 12.0;
+
+/// The duration of `FadeInThemeAnimation` and `FadeOutThemeAnimation`, both linear.
+const FADE_DURATION: Duration = Duration::from_millis(167);
 
 /// `ToolTip.Placement`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,7 +101,7 @@ impl ToolTip {
     }
 
     /// The popup element, positioned at `anchor` with `corner`.
-    fn popup(&self, window: &Window, cx: &App) -> impl IntoElement {
+    fn popup(&self, opacity: f32, window: &Window, cx: &App) -> impl IntoElement {
         let theme = theme(cx).clone();
         let style = theme.control_style("ToolTip", None);
         let text = TextSpec::control(&theme)
@@ -110,6 +113,7 @@ impl ToolTip {
             .role(gpui::Role::Tooltip)
             .test_support()
             .relative()
+            .opacity(opacity)
             .max_w(px(style.number("MaxWidth").unwrap_or_default() as f32))
             .pl(px(padding.left + border.left))
             .pt(px(padding.top + border.top))
@@ -134,8 +138,43 @@ impl ToolTip {
     }
 }
 
+/// The `OpenStates` of the template: `Opened` fades in, `Closed` fades out.
+#[derive(Default)]
+struct Fade {
+    opened: bool,
+    /// The opacity when the state changed, which may be halfway through a fade.
+    from: f32,
+    changed: Option<Instant>,
+}
+
+impl Fade {
+    fn opacity(&self, now: Instant) -> f32 {
+        let target = f32::from(u8::from(self.opened));
+        let t = self
+            .changed
+            .map_or(1.0, |at| progress(at, Duration::ZERO, FADE_DURATION, now));
+        self.from + (target - self.from) * t
+    }
+
+    fn go_to(&mut self, opened: bool, reduce_motion: bool, now: Instant) {
+        if self.opened != opened {
+            *self = Self {
+                opened,
+                from: self.opacity(now),
+                changed: (!reduce_motion).then_some(now),
+            };
+        }
+    }
+
+    fn is_running(&self, now: Instant) -> bool {
+        self.changed
+            .is_some_and(|at| now.saturating_duration_since(at) < FADE_DURATION)
+    }
+}
+
 struct ServiceState {
     open: bool,
+    fade: Fade,
     pointer: Point<Pixels>,
     bounds: Option<Bounds<Pixels>>,
     pending: Option<Task<()>>,
@@ -152,6 +191,7 @@ impl ServiceState {
         let (entered, left) = (cx.weak_entity(), cx.weak_entity());
         Self {
             open: false,
+            fade: Fade::default(),
             pointer: Point::default(),
             bounds: None,
             pending: None,
@@ -276,14 +316,12 @@ fn show_after_delay(
         let _ = cx.update(|_, cx| {
             handle.update(cx, |state, cx| {
                 state.open = true;
+                state.focused = focused;
                 cx.notify();
             })
         });
     });
-    state.update(cx, |state, _| {
-        state.pending = Some(task);
-        state.focused = focused;
-    });
+    state.update(cx, |state, _| state.pending = Some(task));
 }
 
 impl RenderOnce for ToolTipService {
@@ -309,7 +347,17 @@ impl RenderOnce for ToolTipService {
         }
         let open = open && !moved_on;
 
-        let popup = (open && bounds.is_some()).then(|| {
+        let now = Instant::now();
+        let reduce_motion = cx.reduce_motion();
+        let (opacity, fading) = state.update(cx, |state, _| {
+            state.fade.go_to(open, reduce_motion, now);
+            (state.fade.opacity(now), state.fade.is_running(now))
+        });
+        if fading {
+            window.request_animation_frame();
+        }
+
+        let popup = ((open || fading) && bounds.is_some()).then(|| {
             let bounds = bounds.unwrap_or_default();
             let tooltip = &self.tooltip;
             let (horizontal, vertical) =
@@ -384,7 +432,7 @@ impl RenderOnce for ToolTipService {
                     .position(position)
                     .anchor(corner)
                     .snap_to_window_with_margin(px(4.0))
-                    .child(tooltip.popup(window, cx)),
+                    .child(tooltip.popup(opacity, window, cx)),
             )
             .with_priority(TOOLTIP_PRIORITY)
         });
@@ -406,7 +454,8 @@ impl RenderOnce for ToolTipService {
             })
             .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
                 moved.update(cx, |state, _| {
-                    if !state.open {
+                    // It fades out where it was.
+                    if !state.open && !state.fade.is_running(Instant::now()) {
                         state.pointer = event.position;
                     }
                 });
@@ -451,5 +500,25 @@ mod tests {
             .vertical_offset(-80.0);
         assert_eq!(tooltip.placement, ToolTipPlacement::Right);
         assert_eq!(tooltip.vertical_offset, -80.0);
+    }
+
+    #[test]
+    fn fade_turns_back_from_where_it_is() {
+        let start = Instant::now();
+        let half = start + FADE_DURATION / 2;
+        let mut fade = Fade::default();
+        assert_eq!(fade.opacity(start), 0.0);
+        fade.go_to(true, false, start);
+        assert_eq!(fade.opacity(start), 0.0);
+        let opacity = fade.opacity(half);
+        assert!((opacity - 0.5).abs() < 0.01);
+        fade.go_to(false, false, half);
+        assert_eq!(fade.opacity(half), opacity);
+        assert!(fade.is_running(half));
+        assert_eq!(fade.opacity(half + FADE_DURATION), 0.0);
+        assert!(!fade.is_running(half + FADE_DURATION));
+        fade.go_to(true, true, half);
+        assert_eq!(fade.opacity(half), 1.0);
+        assert!(!fade.is_running(half));
     }
 }

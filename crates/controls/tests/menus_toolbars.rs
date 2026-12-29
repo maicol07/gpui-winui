@@ -413,7 +413,10 @@ impl Render for ToolTipView {
 
 #[gpui::test]
 fn app_bar_button_tool_tips_and_command_descriptions(cx: &mut TestAppContext) {
-    cx.update(gpui_winui_core::init);
+    cx.update(|cx| {
+        gpui_winui_core::init(cx);
+        gpui_base::set_reduce_motion_preference(gpui_base::ReduceMotionPreference::Reduce, cx);
+    });
     let (_root, cx) = cx.add_window_view(|window, cx| {
         let view = cx.new(|_| ToolTipView {
             command: gpui_winui_controls::menus_toolbars::XamlUICommand::new()
