@@ -113,7 +113,6 @@ impl ToolTip {
             .role(gpui::Role::Tooltip)
             .test_support()
             .relative()
-            .opacity(opacity)
             .max_w(px(style.number("MaxWidth").unwrap_or_default() as f32))
             .pl(px(padding.left + border.left))
             .pt(px(padding.top + border.top))
@@ -134,7 +133,9 @@ impl ToolTip {
                 None,
                 &theme,
             ))
-            .child(self.content.clone())
+            // Only the text fades: what is below would show through the background, and
+            // light content there looks like a flash.
+            .child(div().opacity(opacity).child(self.content.clone()))
     }
 }
 
