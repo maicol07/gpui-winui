@@ -486,7 +486,7 @@ impl Shared {
         {
             handler(index, window, cx);
         }
-        let gesture = if modifiers.control {
+        let gesture = if modifiers.secondary(cx) {
             Gesture::Secondary
         } else {
             Gesture::Primary
@@ -509,7 +509,7 @@ impl Shared {
         });
         focus.focus(window, cx);
         let mut next = self.selection(cx);
-        next.navigate(self.mode, index, modifiers.control, modifiers.shift);
+        next.navigate(self.mode, index, modifiers.secondary(cx), modifiers.shift);
         self.emit(next, window, cx);
         window.refresh();
     }
@@ -542,7 +542,7 @@ impl Shared {
                 self.activate(current, modifiers, true, window, cx);
                 return true;
             }
-            ("a", _) if modifiers.control => {
+            ("a", _) if modifiers.secondary(cx) => {
                 let mut next = self.selection(cx);
                 if next.select_all(self.mode, self.count) {
                     self.emit(next, window, cx);
