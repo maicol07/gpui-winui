@@ -211,6 +211,10 @@ impl TextSpec {
 
 /// The Segoe UI Variable named instance whose optical size is nearest to `size` pixels.
 fn optical_family(size: f32) -> String {
+    // macOS has no Segoe UI Variable, and chooses the optical size of its font by itself.
+    if cfg!(target_os = "macos") {
+        return ".SystemUIFont".to_owned();
+    }
     let points = size * 0.75;
     let (name, _) = OPTICAL_INSTANCES
         .iter()
@@ -231,10 +235,17 @@ mod tests {
         let theme = Theme::new(ThemeVariant::Light);
         let body = TextSpec::ramp(&theme, TypeRamp::Body);
         assert_eq!((body.size, body.weight), (px(14.0), FontWeight(400.0)));
-        assert_eq!(body.family.as_ref(), "Segoe UI Variable Text");
+        let family = |segoe| {
+            if cfg!(target_os = "macos") {
+                ".SystemUIFont"
+            } else {
+                segoe
+            }
+        };
+        assert_eq!(body.family.as_ref(), family("Segoe UI Variable Text"));
         let title = TextSpec::ramp(&theme, TypeRamp::TitleLarge);
         assert_eq!((title.size, title.weight), (px(40.0), FontWeight(600.0)));
-        assert_eq!(title.family.as_ref(), "Segoe UI Variable Display");
+        assert_eq!(title.family.as_ref(), family("Segoe UI Variable Display"));
         let caption = TextSpec::ramp(&theme, TypeRamp::Caption);
         assert_eq!(caption.size, px(12.0));
     }
