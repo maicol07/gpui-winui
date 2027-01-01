@@ -191,11 +191,12 @@ fn list_view_multiple_toggles_and_extended_ranges(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn list_view_extended_ranges_with_shift_and_ctrl(cx: &mut TestAppContext) {
+    let secondary = cx.update(|cx| Modifiers::secondary_key(cx));
     let mut h = open(cx, Kind::List, SelectionMode::Extended);
     h.click(1, Modifiers::none());
     h.click(3, Modifiers::shift());
     assert_eq!(h.selected(), vec![1, 2, 3]);
-    h.click(4, Modifiers::control());
+    h.click(4, secondary);
     assert_eq!(h.selected(), vec![1, 2, 3, 4]);
 }
 
